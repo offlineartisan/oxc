@@ -28,6 +28,206 @@ fn special_bytes(word: u64) -> u64 {
     has_lf | has_cr | (word & HI)
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn has_avx2() -> bool {
+    #[cfg(target_feature = "avx2")]
+    {
+        true
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+}
+
+/// Return a 16-bit mask with bit `i` set iff `chunk[i]` is `\n`, `\r`, or non-ASCII (`>= 0x80`).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn special_mask_sse2(chunk: &[u8; 16]) -> u32 {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+
+    // SAFETY: SSE2 is enabled by `cfg`, and `chunk` is 16 bytes for an unaligned load.
+    unsafe {
+        #[expect(clippy::cast_ptr_alignment)]
+        let bytes = _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>());
+        #[expect(clippy::cast_possible_wrap)]
+        let lf = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(b'\n' as i8));
+        #[expect(clippy::cast_possible_wrap)]
+        let cr = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(b'\r' as i8));
+        // Non-ASCII bytes already have bit 7 set, so ORing `bytes` marks them for `movemask`.
+        let special = _mm_or_si128(_mm_or_si128(lf, cr), bytes);
+        // `_mm_movemask_epi8` sets only the low 16 bits, so the value is non-negative.
+        #[expect(clippy::cast_sign_loss)]
+        let mask = _mm_movemask_epi8(special) as u32;
+        mask
+    }
+}
+
+/// Return a 32-bit mask with bit `i` set iff `chunk[i]` is `\n`, `\r`, or non-ASCII (`>= 0x80`).
+///
+/// # Safety
+/// Caller must ensure the CPU supports AVX2.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn special_mask_avx2(chunk: &[u8; 32]) -> u32 {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi8,
+    };
+
+    // SAFETY: Caller guarantees AVX2, and `chunk` is 32 bytes for an unaligned load.
+    #[expect(clippy::cast_ptr_alignment)]
+    let bytes = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()) };
+    #[expect(clippy::cast_possible_wrap)]
+    let lf = _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(b'\n' as i8));
+    #[expect(clippy::cast_possible_wrap)]
+    let cr = _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(b'\r' as i8));
+    let special = _mm256_or_si256(_mm256_or_si256(lf, cr), bytes);
+    #[expect(clippy::cast_sign_loss)]
+    let mask = _mm256_movemask_epi8(special) as u32;
+    mask
+}
+
+/// Scan `bytes[offset..]` with 32-byte AVX2 vectors and an overlapping 32-byte tail load.
+///
+/// # Safety
+/// Caller must ensure the CPU supports AVX2, `bytes.len() >= 32`, `offset <= bytes.len()`,
+/// and `bytes[..offset]` contains no `\n`, `\r`, or non-ASCII bytes.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn find_ascii_line_end_avx2(bytes: &[u8], mut offset: usize) -> usize {
+    let len = bytes.len();
+    debug_assert!(len >= 32 && offset <= len);
+
+    while offset + 32 <= len {
+        let chunk: &[u8; 32] = bytes[offset..offset + 32].try_into().unwrap();
+        // SAFETY: Caller guarantees AVX2 support.
+        let mask = unsafe { special_mask_avx2(chunk) };
+        if mask != 0 {
+            return offset + mask.trailing_zeros() as usize;
+        }
+        offset += 32;
+    }
+
+    if offset < len {
+        // Overlapping tail load: bytes before `offset` are already known clean.
+        let tail_start = len - 32;
+        let chunk: &[u8; 32] = bytes[tail_start..].try_into().unwrap();
+        // SAFETY: Caller guarantees AVX2 support.
+        let mask = unsafe { special_mask_avx2(chunk) };
+        if mask != 0 {
+            return tail_start + mask.trailing_zeros() as usize;
+        }
+    }
+
+    len
+}
+
+/// Scan `bytes[offset..]` with 16-byte SSE2 vectors and an overlapping 16-byte tail load.
+///
+/// Precondition: `bytes.len() >= 16`, `offset <= bytes.len()`, and `bytes[..offset]` is clean.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn find_ascii_line_end_sse2_from(bytes: &[u8], mut offset: usize) -> usize {
+    let len = bytes.len();
+    debug_assert!(len >= 16 && offset <= len);
+
+    while offset + 16 <= len {
+        let chunk: &[u8; 16] = bytes[offset..offset + 16].try_into().unwrap();
+        let mask = special_mask_sse2(chunk);
+        if mask != 0 {
+            return offset + mask.trailing_zeros() as usize;
+        }
+        offset += 16;
+    }
+
+    if offset < len {
+        // Overlapping tail load: bytes before `offset` are already known clean.
+        let tail_start = len - 16;
+        let chunk: &[u8; 16] = bytes[tail_start..].try_into().unwrap();
+        let mask = special_mask_sse2(chunk);
+        if mask != 0 {
+            return tail_start + mask.trailing_zeros() as usize;
+        }
+    }
+
+    len
+}
+
+/// Scan `bytes` on x86-64 using SSE2 (16B), runtime/static AVX2 (32B) for long slices,
+/// and overlapping SWAR / scalar fallbacks for `< 16`-byte slices.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn find_ascii_line_end_simd(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len >= 16 {
+        // Inspect the first 16 bytes with SSE2 first so short lines avoid AVX2 transitions.
+        let first = special_mask_sse2(bytes[..16].try_into().unwrap());
+        if first != 0 {
+            return first.trailing_zeros() as usize;
+        }
+        if len >= 48 && has_avx2() {
+            // SAFETY: `has_avx2()` confirmed AVX2, `len >= 48 >= 32`, and `bytes[..16]` is clean.
+            return unsafe { find_ascii_line_end_avx2(bytes, 16) };
+        }
+        return find_ascii_line_end_sse2_from(bytes, 16);
+    }
+
+    if len >= STRIDE {
+        let word = u64::from_le_bytes(bytes[..STRIDE].try_into().unwrap());
+        let special = special_bytes(word);
+        if special != 0 {
+            return special.trailing_zeros() as usize / 8;
+        }
+        if len > STRIDE {
+            let tail_start = len - STRIDE;
+            let word = u64::from_le_bytes(bytes[tail_start..].try_into().unwrap());
+            let special = special_bytes(word);
+            if special != 0 {
+                return tail_start + special.trailing_zeros() as usize / 8;
+            }
+        }
+        return len;
+    }
+
+    for (offset, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' || byte == b'\r' || !byte.is_ascii() {
+            return offset;
+        }
+    }
+    len
+}
+
+/// Portable 8-byte SWAR scan for the first CR, LF, or non-ASCII byte.
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
+fn find_ascii_line_end_swar(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    while offset + STRIDE <= bytes.len() {
+        // Load in little-endian order so the first byte in memory is the least significant,
+        // and `trailing_zeros` finds the first matching byte on any host.
+        let word = u64::from_le_bytes(bytes[offset..offset + STRIDE].try_into().unwrap());
+        let special = special_bytes(word);
+        if special != 0 {
+            return offset + special.trailing_zeros() as usize / 8;
+        }
+        offset += STRIDE;
+    }
+
+    // Fewer than STRIDE bytes remain.
+    while offset < bytes.len() {
+        let byte = bytes[offset];
+        if byte == b'\n' || byte == b'\r' || !byte.is_ascii() {
+            break;
+        }
+        offset += 1;
+    }
+    offset
+}
+
 define_nonmax_u32_index_type! {
     /// Index into vec of `ColumnOffsets`
     struct ColumnOffsetsId;
@@ -50,6 +250,7 @@ define_nonmax_u32_index_type! {
 /// All column lookup tables share one buffer, indexed by `ColumnOffsets::start`.
 /// Storing column offset info which is rarely used in a separate structure keeps `Line` as small as possible.
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct LineOffsetTables {
     lines: Vec<Line>,
     column_offsets: IndexVec<ColumnOffsetsId, ColumnOffsets>,
@@ -57,12 +258,14 @@ pub struct LineOffsetTables {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Line {
     byte_offset_to_start_of_line: u32,
     column_offsets_id: Option<ColumnOffsetsId>,
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct ColumnOffsets {
     byte_offset_to_first: u32,
     start: u32,
@@ -73,6 +276,7 @@ pub struct ColumnOffsets {
 /// UTF-16 code unit at the position *after* each character, so positions
 /// inside a multibyte character still resolve to its starting column.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct ColumnBlock {
     base: u32,
     increments: u32,
@@ -429,11 +633,21 @@ impl<'a> SourcemapBuilder<'a> {
         );
 
         // Short runs between mappings often contain only ASCII. Read the last
-        // word and discard bytes already accounted for by the previous mapping.
+        // vector/word and discard bytes already accounted for by the previous mapping.
         let delta = len - start_index;
         if delta == 0 {
             return;
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if delta <= 16
+            && let Some(bytes) = output.last_chunk::<16>()
+            && (special_mask_sse2(bytes) >> (16 - delta)) == 0
+        {
+            self.generated_column += delta as u32;
+            self.last_generated_update = len;
+            return;
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         if delta <= STRIDE
             && let Some(bytes) = output.last_chunk::<STRIDE>()
             && special_bytes(u64::from_le_bytes(*bytes) >> (8 * (STRIDE - delta))) == 0
@@ -502,30 +716,210 @@ impl<'a> SourcemapBuilder<'a> {
 
     /// Find the first CR, LF, or non-ASCII byte, or return the input length.
     fn find_ascii_line_end(bytes: &[u8]) -> usize {
-        let mut offset = 0;
-        while offset + STRIDE <= bytes.len() {
-            // Load in little-endian order so the first byte in memory is the least significant,
-            // and `trailing_zeros` finds the first matching byte on any host.
-            let word = u64::from_le_bytes(bytes[offset..offset + STRIDE].try_into().unwrap());
-            let special = special_bytes(word);
-            if special != 0 {
-                return offset + special.trailing_zeros() as usize / 8;
-            }
-            offset += STRIDE;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            find_ascii_line_end_simd(bytes)
         }
-
-        // Fewer than STRIDE bytes remain.
-        while offset < bytes.len() {
-            let byte = bytes[offset];
-            if byte == b'\n' || byte == b'\r' || !byte.is_ascii() {
-                break;
-            }
-            offset += 1;
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            find_ascii_line_end_swar(bytes)
         }
-        offset
     }
 
-    fn generate_line_offset_tables(content: &str) -> LineOffsetTables {
+    /// Populate UTF-16 column tables for a line starting at `line_byte_offset` whose first
+    /// non-ASCII byte is at `first_non_ascii`, returning the byte offset of the next line
+    /// if a line terminator is found before EOF.
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::cast_possible_truncation)]
+    fn push_unicode_line(
+        content: &str,
+        lines: &mut [Line],
+        column_offsets: &mut IndexVec<ColumnOffsetsId, ColumnOffsets>,
+        columns: &mut Vec<ColumnBlock>,
+        line_byte_offset: u32,
+        first_non_ascii: usize,
+    ) -> Option<u32> {
+        let byte_offset_from_line_start = first_non_ascii as u32 - line_byte_offset;
+
+        // Record where this line's column table starts in the shared buffer.
+        // Each byte before this line adds at most one entry, so `start <= content.len()` fits in `u32`.
+        let start = columns.len() as u32;
+        let line = lines.last_mut().unwrap();
+        line.column_offsets_id = Some(
+            column_offsets
+                .push(ColumnOffsets { byte_offset_to_first: byte_offset_from_line_start, start }),
+        );
+
+        let mut block = ColumnBlock { base: byte_offset_from_line_start, increments: 0 };
+        let mut next_offset = first_non_ascii as u32;
+        let remaining = &content[first_non_ascii..];
+        for (offset, ch) in remaining.char_indices() {
+            let end = offset + ch.len_utf8();
+            if end / ColumnBlock::LEN != offset / ColumnBlock::LEN {
+                let base = block.base + block.increments.count_ones();
+                columns.push(block);
+                block = ColumnBlock { base, increments: 0 };
+            }
+            let bits = if ch.len_utf16() == 2 { 3 } else { 1 };
+            block.increments |= bits << (2 * (end % ColumnBlock::LEN));
+
+            if matches!(ch, '\r' | '\n' | LS | PS) {
+                columns.push(block);
+                next_offset += end as u32;
+                if ch == '\r' && remaining.as_bytes().get(end) == Some(&b'\n') {
+                    next_offset += 1;
+                }
+                return Some(next_offset);
+            }
+        }
+
+        columns.push(block);
+        None
+    }
+
+    /// Bulk SIMD chunked line-offset table builder.
+    ///
+    /// Processes `CHUNK` bytes per mask and drains all special bytes in the chunk with
+    /// `trailing_zeros` + `mask &= mask - 1`, avoiding restarting vector loads at every newline.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[expect(clippy::inline_always, clippy::cast_possible_truncation)]
+    #[inline(always)]
+    fn generate_line_offset_tables_chunked<const CHUNK: usize, F>(
+        content: &str,
+        chunk_mask: F,
+    ) -> LineOffsetTables
+    where
+        F: Fn(&[u8; CHUNK]) -> u32,
+    {
+        let bytes = content.as_bytes();
+        let len = bytes.len();
+        let mut lines = Vec::with_capacity(len / 24 + 1);
+        let mut column_offsets = IndexVec::new();
+        // Append all Unicode lines' column tables directly to a shared buffer.
+        let mut columns = Vec::new();
+        lines.push(Line { byte_offset_to_start_of_line: 0, column_offsets_id: None });
+
+        let mut line_byte_offset = 0_u32;
+        let mut pos = 0_usize;
+
+        while pos + CHUNK <= len {
+            let chunk: &[u8; CHUNK] = bytes[pos..pos + CHUNK].try_into().unwrap();
+            let mut mask = chunk_mask(chunk);
+            let mut next_pos = pos + CHUNK;
+
+            while mask != 0 {
+                let tz = mask.trailing_zeros() as usize;
+                let idx = pos + tz;
+                let b = bytes[idx];
+                if b == b'\n' {
+                    line_byte_offset = (idx + 1) as u32;
+                    lines.push(Line {
+                        byte_offset_to_start_of_line: line_byte_offset,
+                        column_offsets_id: None,
+                    });
+                    mask &= mask - 1;
+                } else if b == b'\r' {
+                    mask &= mask - 1;
+                    if bytes.get(idx + 1) == Some(&b'\n') {
+                        line_byte_offset = (idx + 2) as u32;
+                        lines.push(Line {
+                            byte_offset_to_start_of_line: line_byte_offset,
+                            column_offsets_id: None,
+                        });
+                        if tz + 1 < CHUNK {
+                            debug_assert_eq!(mask.trailing_zeros() as usize, tz + 1);
+                            mask &= mask - 1;
+                        } else {
+                            debug_assert_eq!(mask, 0);
+                            next_pos = idx + 2;
+                        }
+                    } else {
+                        line_byte_offset = (idx + 1) as u32;
+                        lines.push(Line {
+                            byte_offset_to_start_of_line: line_byte_offset,
+                            column_offsets_id: None,
+                        });
+                    }
+                } else {
+                    let Some(next_line) = Self::push_unicode_line(
+                        content,
+                        &mut lines,
+                        &mut column_offsets,
+                        &mut columns,
+                        line_byte_offset,
+                        idx,
+                    ) else {
+                        return LineOffsetTables { lines, column_offsets, columns };
+                    };
+                    line_byte_offset = next_line;
+                    lines.push(Line {
+                        byte_offset_to_start_of_line: line_byte_offset,
+                        column_offsets_id: None,
+                    });
+                    next_pos = next_line as usize;
+                    break;
+                }
+            }
+            pos = next_pos;
+        }
+
+        while pos < len {
+            let b = bytes[pos];
+            if b == b'\n' {
+                pos += 1;
+                line_byte_offset = pos as u32;
+                lines.push(Line {
+                    byte_offset_to_start_of_line: line_byte_offset,
+                    column_offsets_id: None,
+                });
+            } else if b == b'\r' {
+                pos += 1 + usize::from(bytes.get(pos + 1) == Some(&b'\n'));
+                line_byte_offset = pos as u32;
+                lines.push(Line {
+                    byte_offset_to_start_of_line: line_byte_offset,
+                    column_offsets_id: None,
+                });
+            } else if !b.is_ascii() {
+                let Some(next_line) = Self::push_unicode_line(
+                    content,
+                    &mut lines,
+                    &mut column_offsets,
+                    &mut columns,
+                    line_byte_offset,
+                    pos,
+                ) else {
+                    return LineOffsetTables { lines, column_offsets, columns };
+                };
+                line_byte_offset = next_line;
+                lines.push(Line {
+                    byte_offset_to_start_of_line: line_byte_offset,
+                    column_offsets_id: None,
+                });
+                pos = next_line as usize;
+            } else {
+                pos += 1;
+            }
+        }
+
+        LineOffsetTables { lines, column_offsets, columns }
+    }
+
+    /// 32-byte AVX2 specialization of [`Self::generate_line_offset_tables_chunked`].
+    ///
+    /// # Safety
+    /// Caller must ensure the CPU supports AVX2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn generate_line_offset_tables_avx2(content: &str) -> LineOffsetTables {
+        // SAFETY: Caller guarantees AVX2, and this function is compiled with AVX2 enabled.
+        Self::generate_line_offset_tables_chunked::<32, _>(content, |chunk| unsafe {
+            special_mask_avx2(chunk)
+        })
+    }
+
+    #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
+    fn generate_line_offset_tables_swar(content: &str) -> LineOffsetTables {
         let mut lines = Vec::with_capacity(content.len() / 24 + 1);
         let mut column_offsets = IndexVec::new();
         // Append all Unicode lines' column tables directly to a shared buffer.
@@ -538,7 +932,7 @@ impl<'a> SourcemapBuilder<'a> {
         // If a Unicode character found, read rest of line char-by-char, populating `columns` Vec.
         // At end of line, go back to top of outer loop, and again assume ASCII for next line.
         let mut line_byte_offset = 0;
-        'lines: loop {
+        loop {
             lines.push(Line {
                 byte_offset_to_start_of_line: line_byte_offset,
                 column_offsets_id: None,
@@ -546,7 +940,7 @@ impl<'a> SourcemapBuilder<'a> {
 
             let remaining = &content.as_bytes()[line_byte_offset as usize..];
 
-            let ascii_end = Self::find_ascii_line_end(remaining);
+            let ascii_end = find_ascii_line_end_swar(remaining);
             let Some(&byte) = remaining.get(ascii_end) else {
                 // EOF reached, and remainder of file is plain ASCII.
                 break;
@@ -566,55 +960,40 @@ impl<'a> SourcemapBuilder<'a> {
                 // Line break found.
                 // `byte_offset_from_line_start` is now the length of line *including* line break.
                 line_byte_offset += byte_offset_from_line_start;
-                continue 'lines;
+                continue;
             }
 
             // Slow path: process the rest of the line char-by-char, starting at the first
             // non-ASCII byte (which may itself start a Unicode line break such as LS/PS).
-            #[expect(clippy::cast_possible_truncation)]
-            let byte_offset_from_line_start = ascii_end as u32;
-
-            // Record where this line's column table starts in the shared buffer.
-            // Each byte before this line adds at most one entry, so `start <= content.len()` fits in `u32`.
-            #[expect(clippy::cast_possible_truncation)]
-            let start = columns.len() as u32;
-            let line = lines.last_mut().unwrap();
-            line.column_offsets_id =
-                Some(column_offsets.push(ColumnOffsets {
-                    byte_offset_to_first: byte_offset_from_line_start,
-                    start,
-                }));
-
-            let mut block = ColumnBlock { base: byte_offset_from_line_start, increments: 0 };
-            line_byte_offset += byte_offset_from_line_start;
-            let remaining = &content[line_byte_offset as usize..];
-            for (offset, ch) in remaining.char_indices() {
-                let end = offset + ch.len_utf8();
-                if end / ColumnBlock::LEN != offset / ColumnBlock::LEN {
-                    let base = block.base + block.increments.count_ones();
-                    columns.push(block);
-                    block = ColumnBlock { base, increments: 0 };
-                }
-                let bits = if ch.len_utf16() == 2 { 3 } else { 1 };
-                block.increments |= bits << (2 * (end % ColumnBlock::LEN));
-
-                if matches!(ch, '\r' | '\n' | LS | PS) {
-                    columns.push(block);
-                    #[expect(clippy::cast_possible_truncation)]
-                    let byte_len = end as u32;
-                    line_byte_offset += byte_len;
-                    if ch == '\r' && remaining.as_bytes().get(end) == Some(&b'\n') {
-                        line_byte_offset += 1;
-                    }
-                    continue 'lines;
-                }
-            }
-
-            columns.push(block);
-            break 'lines;
+            let Some(next_line) = Self::push_unicode_line(
+                content,
+                &mut lines,
+                &mut column_offsets,
+                &mut columns,
+                line_byte_offset,
+                line_byte_offset as usize + ascii_end,
+            ) else {
+                break;
+            };
+            line_byte_offset = next_line;
         }
 
         LineOffsetTables { lines, column_offsets, columns }
+    }
+
+    fn generate_line_offset_tables(content: &str) -> LineOffsetTables {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            if content.len() >= 32 && has_avx2() {
+                // SAFETY: `has_avx2()` confirmed AVX2 support on this CPU.
+                return unsafe { Self::generate_line_offset_tables_avx2(content) };
+            }
+            Self::generate_line_offset_tables_chunked::<16, _>(content, special_mask_sse2)
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            Self::generate_line_offset_tables_swar(content)
+        }
     }
 }
 
@@ -725,8 +1104,9 @@ mod test {
 
     #[test]
     fn ascii_scan_word_and_tail_bytes() {
-        // Exercise each byte value at every position in both full words and short tails.
-        for len in 1..=24 {
+        // Exercise each byte value at every position across scalar, SWAR, SSE2, AVX2,
+        // and overlapping-tail boundaries (0..=80 bytes).
+        for len in 1..=80 {
             for index in 0..len {
                 for byte in 0..=u8::MAX {
                     let mut bytes = vec![b'x'; len];
@@ -734,6 +1114,7 @@ mod test {
                     let expected =
                         if matches!(byte, b'\n' | b'\r' | 0x80..=0xff) { index } else { len };
                     assert_eq!(SourcemapBuilder::find_ascii_line_end(&bytes), expected);
+                    assert_eq!(find_ascii_line_end_swar(&bytes), expected);
                 }
             }
         }
@@ -741,6 +1122,139 @@ mod test {
         // Subtraction can mark bytes after a match too; the first match must be used.
         for bytes in [b"xx\n\x0b\r\x0cxx", b"xx\r\x0c\n\x0bxx", b"xx\x80\n\x0bxxx"] {
             assert_eq!(SourcemapBuilder::find_ascii_line_end(bytes), 2);
+            assert_eq!(find_ascii_line_end_swar(bytes), 2);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn ascii_scan_simd_backend_parity() {
+        for len in 0..=96 {
+            let mut bytes = vec![b'a'; len];
+            assert_eq!(find_ascii_line_end_simd(&bytes), len);
+            assert_eq!(find_ascii_line_end_swar(&bytes), len);
+            if len >= 16 {
+                assert_eq!(find_ascii_line_end_sse2_from(&bytes, 0), len);
+            }
+            if len >= 32 && has_avx2() {
+                // SAFETY: `has_avx2()` checked above, `len >= 32`, `bytes[..0]` is empty.
+                assert_eq!(unsafe { find_ascii_line_end_avx2(&bytes, 0) }, len);
+            }
+
+            for pos in 0..len {
+                for special in [b'\n', b'\r', 0x80, 0xC3, 0xE2, 0xFF] {
+                    bytes[pos] = special;
+                    assert_eq!(find_ascii_line_end_simd(&bytes), pos);
+                    assert_eq!(find_ascii_line_end_swar(&bytes), pos);
+                    if len >= 16 {
+                        assert_eq!(find_ascii_line_end_sse2_from(&bytes, 0), pos);
+                    }
+                    if len >= 32 && has_avx2() {
+                        // SAFETY: `has_avx2()` checked above, `len >= 32`, `bytes[..0]` is empty.
+                        assert_eq!(unsafe { find_ascii_line_end_avx2(&bytes, 0) }, pos);
+                    }
+                }
+                bytes[pos] = b'a';
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn line_offset_tables_simd_swar_parity() {
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            "a".to_string(),
+            "\n".to_string(),
+            "\r".to_string(),
+            "\r\n".to_string(),
+            "é\r\n".to_string(),
+            "é\u{2028}".to_string(),
+            "a\né".to_string(),
+        ];
+
+        // Place every terminator and Unicode pattern across 16-byte and 32-byte boundaries,
+        // including CRLF split across chunk boundaries and mixed ASCII + Unicode chunks.
+        for prefix_len in 0..=66 {
+            let prefix = "a".repeat(prefix_len);
+            for suffix in [
+                "\n",
+                "\r",
+                "\r\n",
+                "\r\r\n",
+                "\r\n\r\nb",
+                "\n\n\r\nb\n",
+                "\n\r\né😀\npost\r\n",
+                "é\r\n",
+                "😀\u{2028}b\r\nc",
+                "\u{2029}x",
+                "a\né\nb\r\nc",
+            ] {
+                cases.push(format!("{prefix}{suffix}"));
+            }
+        }
+
+        for source in &cases {
+            let expected = SourcemapBuilder::generate_line_offset_tables_swar(source);
+            let sse2 = SourcemapBuilder::generate_line_offset_tables_chunked::<16, _>(
+                source,
+                special_mask_sse2,
+            );
+            assert_eq!(sse2, expected, "SSE2 mismatch on {source:?}");
+            if has_avx2() {
+                // SAFETY: `has_avx2()` checked above.
+                let avx2 = unsafe { SourcemapBuilder::generate_line_offset_tables_avx2(source) };
+                assert_eq!(avx2, expected, "AVX2 mismatch on {source:?}");
+            }
+            assert_eq!(
+                SourcemapBuilder::generate_line_offset_tables(source),
+                expected,
+                "dispatched mismatch on {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_line_and_column_short_run_boundaries() {
+        // Directly test the short-run fast path for `delta = 1..=16` with special bytes
+        // immediately before the suffix (must stay ASCII fast path) and at every index
+        // inside the suffix (must fall back and compute the exact line and column).
+        for prefix_len in [16usize, 17, 24, 32] {
+            for delta in 1..=16usize {
+                // Special byte immediately before the `delta`-byte ASCII suffix.
+                let mut output = vec![b'a'; prefix_len + delta];
+                output[prefix_len - 1] = b'\n';
+                let mut builder = SourcemapBuilder::new(Path::new("x.js"), "");
+                builder.update_generated_line_and_column(&output[..prefix_len]);
+                assert_eq!((builder.generated_line, builder.generated_column), (1, 0));
+                builder.update_generated_line_and_column(&output);
+                assert_eq!(
+                    (builder.generated_line, builder.generated_column),
+                    (1, u32::try_from(delta).unwrap()),
+                    "clean suffix mismatch: prefix_len={prefix_len}, delta={delta}"
+                );
+
+                // Special byte at every position inside the `delta`-byte suffix.
+                for offset in 0..delta {
+                    for &(special, expected_line, expected_col) in &[
+                        ("\n", 2_u32, u32::try_from(delta - offset - 1).unwrap()),
+                        ("\r", 2_u32, u32::try_from(delta - offset - 1).unwrap()),
+                    ] {
+                        let mut s = format!("{}\n", "a".repeat(prefix_len - 1));
+                        s.push_str(&"b".repeat(offset));
+                        s.push_str(special);
+                        s.push_str(&"c".repeat(delta - offset - 1));
+                        let mut b = SourcemapBuilder::new(Path::new("x.js"), "");
+                        b.update_generated_line_and_column(&s.as_bytes()[..prefix_len]);
+                        b.update_generated_line_and_column(s.as_bytes());
+                        assert_eq!(
+                            (b.generated_line, b.generated_column),
+                            (expected_line, expected_col),
+                            "special {special:?} at offset={offset}, delta={delta}"
+                        );
+                    }
+                }
+            }
         }
     }
 
